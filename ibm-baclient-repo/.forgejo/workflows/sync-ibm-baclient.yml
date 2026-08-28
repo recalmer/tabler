@@ -16,7 +16,9 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v4
+        # forgejo-actions/checkout ist in Forgejo v16 nativ verfügbar
+        # (kein externer GitHub-Zugriff nötig, sofern DEFAULT_ACTIONS_URL nicht auf github.com zeigt)
+        uses: https://code.forgejo.org/actions/checkout@v4
         with:
           token: ${{ secrets.WORKFLOW_TOKEN }}
 
@@ -164,6 +166,7 @@ jobs:
           import datetime
           import urllib.request
           import urllib.error
+          import urllib.parse
 
           FORGEJO_URL = os.environ['FORGEJO_URL'].rstrip('/')
           REPO       = os.environ['REPO']
