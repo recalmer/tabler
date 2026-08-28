@@ -1,0 +1,363 @@
+name: Sync IBM Storage Protect BA Client
+
+on:
+  schedule:
+    - cron: '0 3 * * 3'   # Jeden Mittwoch um 03:00 UTC
+  workflow_dispatch:        # Manueller Start über die Forgejo-Oberfläche
+
+env:
+  FORGEJO_URL: https://git-pub.comramo.net
+  REPO: ${{ github.repository }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.WORKFLOW_TOKEN }}
+
+      - name: IBM-Verzeichnisse durchsuchen und neueste Versionen ermitteln
+        id: discover
+        run: |
+          python3 << 'PYEOF'
+          import urllib.request
+          import re
+          import json
+          import os
+          import sys
+          from html.parser import HTMLParser
+
+          class LinkParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.links = []
+              def handle_starttag(self, tag, attrs):
+                  if tag == 'a':
+                      for attr, val in attrs:
+                          if attr == 'href' and not val.startswith('?') and not val.startswith('/') and not val == '../':
+                              self.links.append(val.rstrip('/'))
+
+          def fetch_listing(url):
+              try:
+                  req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; ForgejoSync/1.0)'})
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return resp.read().decode('utf-8', errors='replace')
+              except Exception as e:
+                  print(f"WARN: {url} nicht erreichbar: {e}", file=sys.stderr)
+                  return ""
+
+          def find_latest(base_url, regex):
+              html = fetch_listing(base_url)
+              if not html:
+                  return None, None
+              parser = LinkParser()
+              parser.feed(html)
+
+              matched = []
+              for link in parser.links:
+                  m = re.fullmatch(regex, link)
+                  if m:
+                      ver = tuple(int(x) for x in m.groups()[:4])
+                      matched.append((ver, link, base_url + link))
+
+              if not matched:
+                  return None, None
+
+              best = max(matched, key=lambda x: x[0])
+              version_str = '.'.join(str(x) for x in best[0])
+              return best[1], version_str, best[2]
+
+          # Quell-URLs und Datei-Muster pro Platform
+          # Hauptversionen (v8.2.2.x) werden gegenüber Patch-Versionen bevorzugt,
+          # sofern die Versionsnummer höher ist.
+          # sha256_suffix: Dateiendung der IBM-Prüfsummendatei (relativ zum Hauptpaket)
+          # Beispiel: "8.2.1.2-TIV-TSMBAC-WinX64.exe.sha256sum.txt"
+          SOURCES = {
+              'windows': {
+                  'urls': [
+                      (
+                          'https://www3.software.ibm.com/storage/tivoli-storage-management/maintenance/client/v8r2/Windows/x64/v822/',
+                          r'(\d+)\.(\d+)\.(\d+)\.(\d+)-TIV-TSMBAC-WinX64\.exe'
+                      ),
+                      (
+                          'https://www3.software.ibm.com/storage/tivoli-storage-management/patches/client/v8r2/Windows/x64/v821/',
+                          r'(\d+)\.(\d+)\.(\d+)\.(\d+)-TIV-TSMBAC-WinX64\.exe'
+                      ),
+                  ],
+                  'sha256_suffix': '.sha256sum.txt',
+              },
+              'linux_deb': {
+                  'urls': [
+                      (
+                          'https://www3.software.ibm.com/storage/tivoli-storage-management/maintenance/client/v8r2/Linux/LinuxX86_DEB/BA/v822/',
+                          r'(\d+)\.(\d+)\.(\d+)\.(\d+)-TIV-TSMBAC-LinuxX86_DEB\.tar'
+                      ),
+                      (
+                          'https://www3.software.ibm.com/storage/tivoli-storage-management/patches/client/v8r1/Linux/LinuxX86_DEB/v8127/',
+                          r'(\d+)\.(\d+)\.(\d+)\.(\d+)-TIV-TSMBAC-LinuxX86_DEB\.tar'
+                      ),
+                  ],
+                  'sha256_suffix': '.sha256sum.txt',
+              },
+              'linux_rpm': {
+                  'urls': [
+                      (
+                          'https://www3.software.ibm.com/storage/tivoli-storage-management/maintenance/client/v8r2/Linux/LinuxX86/BA/v822/',
+                          r'(\d+)\.(\d+)\.(\d+)\.(\d+)-TIV-TSMBAC-LinuxX86\.tar'
+                      ),
+                      (
+                          'https://www3.software.ibm.com/storage/tivoli-storage-management/patches/client/v8r1/Linux/LinuxX86/BA/v8127/',
+                          r'(\d+)\.(\d+)\.(\d+)\.(\d+)-TIV-TSMBAC-LinuxX86\.tar'
+                      ),
+                  ],
+                  'sha256_suffix': '.sha256sum.txt',
+              },
+          }
+
+          results = {}
+          for platform, cfg in SOURCES.items():
+              best_ver = (0, 0, 0, 0)
+              best_entry = None
+
+              for base_url, regex in cfg['urls']:
+                  result = find_latest(base_url, regex)
+                  if result[0] is None:
+                      continue
+                  filename, version_str, download_url = result
+                  ver_tuple = tuple(int(x) for x in version_str.split('.'))
+                  if ver_tuple > best_ver:
+                      best_ver = ver_tuple
+                      sha_suffix = cfg['sha256_suffix']
+                      best_entry = {
+                          'filename': filename,
+                          'version': version_str,
+                          'download_url': download_url,
+                          'sha256_url': download_url + sha_suffix,
+                          'sha256_filename': filename + sha_suffix,
+                      }
+
+              if best_entry:
+                  results[platform] = best_entry
+                  print(f"{platform}: {best_entry['filename']} (v{best_entry['version']})")
+              else:
+                  print(f"{platform}: Keine Datei gefunden", file=sys.stderr)
+
+          output_file = os.environ.get('GITHUB_OUTPUT', '/dev/stdout')
+          with open(output_file, 'a') as f:
+              f.write(f"matrix={json.dumps(results)}\n")
+          PYEOF
+
+      - name: Dateien prüfen, herunterladen und als Release bereitstellen
+        env:
+          WORKFLOW_TOKEN: ${{ secrets.WORKFLOW_TOKEN }}
+          MATRIX: ${{ steps.discover.outputs.matrix }}
+        run: |
+          python3 << 'PYEOF'
+          import json
+          import os
+          import hashlib
+          import sys
+          import datetime
+          import urllib.request
+          import urllib.error
+
+          FORGEJO_URL = os.environ['FORGEJO_URL'].rstrip('/')
+          REPO       = os.environ['REPO']
+          TOKEN      = os.environ['WORKFLOW_TOKEN']
+          matrix     = json.loads(os.environ.get('MATRIX', '{}'))
+
+          if not matrix:
+              print("Keine Quellen gefunden, Abbruch.")
+              sys.exit(0)
+
+          def api(method, path, data=None, raw_body=None, content_type='application/json'):
+              url = f"{FORGEJO_URL}/api/v1{path}"
+              headers = {
+                  'Authorization': f'token {TOKEN}',
+                  'Content-Type': content_type,
+              }
+              body = None
+              if data is not None:
+                  body = json.dumps(data).encode()
+              elif raw_body is not None:
+                  body = raw_body
+              req = urllib.request.Request(url, data=body, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      return resp.status, json.loads(resp.read() or b'{}')
+              except urllib.error.HTTPError as e:
+                  return e.code, {}
+
+          def get_release_by_tag(tag):
+              status, data = api('GET', f'/repos/{REPO}/releases/tags/{tag}')
+              if status == 200:
+                  return data
+              return None
+
+          def create_release(tag, version, notes):
+              _, data = api('POST', f'/repos/{REPO}/releases', {
+                  'tag_name': tag,
+                  'name': f'IBM SP BA Client v{version}',
+                  'body': notes,
+                  'draft': False,
+                  'prerelease': False,
+              })
+              return data
+
+          def list_assets(release_id):
+              _, data = api('GET', f'/repos/{REPO}/releases/{release_id}/assets')
+              if isinstance(data, list):
+                  return {a['name']: a for a in data}
+              return {}
+
+          def upload_asset(release_id, filepath, name):
+              with open(filepath, 'rb') as f:
+                  content = f.read()
+              url = f"{FORGEJO_URL}/api/v1/repos/{REPO}/releases/{release_id}/assets?name={urllib.parse.quote(name)}"
+              headers = {
+                  'Authorization': f'token {TOKEN}',
+                  'Content-Type': 'application/octet-stream',
+              }
+              req = urllib.request.Request(url, data=content, headers=headers, method='POST')
+              with urllib.request.urlopen(req) as resp:
+                  return resp.status
+
+          def download(url, dest):
+              print(f"  Lade herunter: {url}")
+              req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; ForgejoSync/1.0)'})
+              with urllib.request.urlopen(req, timeout=600) as resp:
+                  total = int(resp.headers.get('Content-Length', 0))
+                  downloaded = 0
+                  with open(dest, 'wb') as f:
+                      while True:
+                          chunk = resp.read(1 << 17)  # 128 KB Blöcke
+                          if not chunk:
+                              break
+                          f.write(chunk)
+                          downloaded += len(chunk)
+                          if total:
+                              pct = downloaded * 100 // total
+                              print(f"  {pct}% ({downloaded//(1<<20)} MB / {total//(1<<20)} MB)", end='\r')
+              print()
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 17), b''):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          import urllib.parse
+
+          # Manifest laden
+          manifest_path = 'manifest.json'
+          if os.path.exists(manifest_path):
+              with open(manifest_path) as f:
+                  manifest = json.load(f)
+          else:
+              manifest = {'platforms': {}}
+
+          changes = 0
+
+          for platform, info in matrix.items():
+              filename     = info['filename']
+              version      = info['version']
+              src_url      = info['download_url']
+              sha_url      = info['sha256_url']
+              sha_filename = info['sha256_filename']
+              tag          = f"v{version}"
+
+              print(f"\n{'='*60}")
+              print(f"Platform: {platform}  |  Version: {version}  |  Datei: {filename}")
+
+              # Release ermitteln oder anlegen
+              release = get_release_by_tag(tag)
+              if not release:
+                  print(f"  Release {tag} wird angelegt ...")
+                  notes = (
+                      f"IBM Storage Protect Backup-Archive Client **v{version}**\n\n"
+                      f"Automatisch synchronisiert am "
+                      f"{datetime.datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')} "
+                      f"von IBM Software Distribution.\n\n"
+                      f"SHA256-Prüfsummen liegen als `.sha256sum.txt`-Assets bei."
+                  )
+                  release = create_release(tag, version, notes)
+
+              release_id = release.get('id')
+              if not release_id:
+                  print(f"  FEHLER: Release konnte nicht erstellt werden.", file=sys.stderr)
+                  continue
+
+              # Prüfen ob Asset bereits vorhanden
+              assets = list_assets(release_id)
+              if filename in assets:
+                  print(f"  {filename} bereits vorhanden – übersprungen.")
+                  # Manifest trotzdem aktualisieren
+              else:
+                  tmp_bin = f"/tmp/{filename}"
+                  tmp_sha = f"/tmp/{sha_filename}"
+
+                  # IBM-Prüfsummendatei herunterladen
+                  print(f"  Lade SHA256 von IBM: {sha_url}")
+                  download(sha_url, tmp_sha)
+
+                  # Hauptpaket herunterladen
+                  download(src_url, tmp_bin)
+
+                  # Gegen IBM-Prüfsumme verifizieren
+                  print("  Verifiziere Integrität ...")
+                  with open(tmp_sha) as sf:
+                      expected_hash = sf.read().split()[0]
+                  actual_hash = sha256(tmp_bin)
+                  if actual_hash != expected_hash:
+                      print(f"  FEHLER: SHA256-Mismatch! Erwartet: {expected_hash}, Erhalten: {actual_hash}", file=sys.stderr)
+                      os.remove(tmp_bin)
+                      os.remove(tmp_sha)
+                      continue
+                  print(f"  SHA256 OK: {actual_hash}")
+
+                  print(f"  Lade {filename} in Release {tag} hoch ...")
+                  upload_asset(release_id, tmp_bin, filename)
+                  upload_asset(release_id, tmp_sha, sha_filename)
+
+                  os.remove(tmp_bin)
+                  os.remove(tmp_sha)
+                  print(f"  OK: {filename} hochgeladen.")
+                  changes += 1
+
+              # Manifest aktualisieren
+              manifest['platforms'][platform] = {
+                  'version': version,
+                  'filename': filename,
+                  'release_tag': tag,
+                  'download_url': f"{FORGEJO_URL}/{REPO}/releases/download/{tag}/{filename}",
+                  'sha256_url':   f"{FORGEJO_URL}/{REPO}/releases/download/{tag}/{filename}.sha256",
+              }
+
+          now = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+          manifest['last_checked'] = now
+          if changes:
+              manifest['last_updated'] = now
+
+          with open(manifest_path, 'w') as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write('\n')
+
+          print(f"\nFertig. {changes} neue Datei(en) hochgeladen.")
+          PYEOF
+
+      - name: manifest.json committen
+        run: |
+          git config user.name  "Forgejo Actions Bot"
+          git config user.email "actions-noreply@git-pub.comramo.net"
+          git add manifest.json
+          if git diff --staged --quiet; then
+            echo "Keine Änderungen am Manifest."
+          else
+            git commit -m "chore: manifest.json aktualisiert [skip ci]"
+            git push origin HEAD
+          fi
